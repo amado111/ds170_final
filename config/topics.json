@@ -1,55 +1,27 @@
 {
   "academic_workload": {
     "name": "Academic workload",
-    "prototypes": [
-      "I have too many assignments and deadlines at the same time.",
-      "It's hard to manage my time between classes, exams, and everything I have to submit.",
-      "The amount of coursework is overwhelming and I feel stressed trying to keep up.",
-      "I struggle to balance my studies with other responsibilities."
-    ],
+    "description": "Managing coursework, deadlines, exams, and time.",
     "keywords": []
   },
   "internet_connectivity": {
     "name": "Internet connectivity",
-    "prototypes": [
-      "The wifi is slow or keeps disconnecting when I try to do my schoolwork.",
-      "I have trouble getting a stable internet connection for online classes and submissions.",
-      "My connection drops during video calls or when I'm uploading assignments.",
-      "I have to use mobile data because the connection is unreliable.",
-      "The connection keeps logging me out and I have to sign in again.",
-      "Pages and videos stop loading or the picture gets blurry and pixelated.",
-      "The signal is weak in some rooms, so I look for a spot with more bars."
-    ],
+    "description": "Internet or wifi when doing university work, at home or on campus.",
     "keywords": []
   },
   "campus_transportation": {
     "name": "Campus transportation",
-    "prototypes": [
-      "Getting to campus takes a long time because of traffic and unreliable buses.",
-      "The commute to university is expensive and tiring.",
-      "It's difficult to find parking or a ride when I need to get to class.",
-      "Moving between different buildings on campus takes too long."
-    ],
+    "description": "Travel to, from, and around campus.",
     "keywords": []
   },
   "campus_food_access": {
     "name": "Campus food access",
-    "prototypes": [
-      "The cafeteria has long lines and limited food options.",
-      "Food on campus is expensive, so I often skip meals or bring my own.",
-      "There are few places to eat on campus, and many close early.",
-      "It's hard to find healthy or affordable food between classes."
-    ],
+    "description": "Obtaining food on campus: places, prices, queues, choice.",
     "keywords": []
   },
   "study_spaces": {
     "name": "Study spaces",
-    "prototypes": [
-      "The library is crowded and it's hard to find a seat.",
-      "It's too noisy to concentrate in most places where I can study.",
-      "There aren't enough quiet spaces or rooms for group work on campus.",
-      "The study areas lack power outlets, good lighting, or comfortable seating."
-    ],
+    "description": "Using study spaces on campus: library, rooms, seats, noise.",
     "keywords": []
   }
 }

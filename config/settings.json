@@ -1,0 +1,14 @@
+{
+  "paths": {
+    "train_dir": "dataset/train",
+    "cache_dir": "cache",
+    "label_dir": "labels"
+  },
+  "preprocessing": {
+    "marker_pattern": "\\[[^\\]]+\\]"
+  },
+  "embeddings": {
+    "model": "sentence-transformers/all-MiniLM-L6-v2"
+  },
+  "seed": 42
+}
