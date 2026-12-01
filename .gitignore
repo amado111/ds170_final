@@ -13,6 +13,7 @@ cache/
 
 # Secrets (e.g. Gemini API key)
 .env
+.streamlit
 
 # OS / editor files
 .DS_Store

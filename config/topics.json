@@ -2,26 +2,26 @@
   "academic_workload": {
     "name": "Academic workload",
     "description": "Managing coursework, deadlines, exams, and time.",
-    "keywords": []
+    "keywords": ["assignment", "deadline", "exam", "midterm", "quiz", "essay", "report", "workload", "homework", "problem set", "coursework", "extension", "reading", "project", "marks", "grade"]
   },
   "internet_connectivity": {
     "name": "Internet connectivity",
     "description": "Internet or wifi when doing university work, at home or on campus.",
-    "keywords": []
+    "keywords": ["wifi", "wi-fi", "internet", "connection", "network", "online", "mobile data", "data plan", "signal", "bandwidth", "buffering", "offline", "router", "broadband"]
   },
   "campus_transportation": {
     "name": "Campus transportation",
     "description": "Travel to, from, and around campus.",
-    "keywords": []
+    "keywords": ["bus", "train", "shuttle", "commute", "bike", "cycle", "walk", "drive", "parking", "traffic", "fare", "ride", "lift", "station", "route", "transport", "tram", "taxi", "car"]
   },
   "campus_food_access": {
     "name": "Campus food access",
     "description": "Obtaining food on campus: places, prices, queues, choice.",
-    "keywords": []
+    "keywords": ["food", "cafeteria", "café", "cafe", "canteen", "lunch", "breakfast", "dinner", "meal", "coffee", "kiosk", "snack", "vending", "eat", "menu", "sandwich", "food court"]
   },
   "study_spaces": {
     "name": "Study spaces",
     "description": "Using study spaces on campus: library, rooms, seats, noise.",
-    "keywords": []
+    "keywords": ["library", "study room", "study space", "study area", "seat", "quiet", "desk", "carrel", "noise", "noisy", "lounge", "outlet", "group room", "reading room", "computer room", "common room"]
   }
 }
