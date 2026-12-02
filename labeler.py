@@ -3,8 +3,18 @@
 Run from the project root with:
     streamlit run labeler.py
 
-Reads labels/sentences_train.csv and config/topics.json.
-Saves labels/labels_<name>.csv after every sentence.
+Input:
+    labels/sentences_train.csv  one row per sentence (sentence_id, transcript,
+                                sentence_index, text)
+    config/topics.json          topic names and descriptions
+
+Output:
+    labels/labels_<name>.csv    one row per labeled sentence, saved after every sentence
+        sentence_id  matches the sentence file
+        labels       topics separated by ";", or "other" when no topic is checked
+        unsure       "1" if the labeler was not confident, otherwise "0"
+
+Labeling resumes at the first unlabeled sentence when the same name is entered again.
 """
 import json
 import re
@@ -13,6 +23,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+# Settings
 SENTENCE_FILE = Path("labels/sentences_train.csv")
 TOPICS_FILE = Path("config/topics.json")
 LABEL_DIR = Path("labels")
@@ -27,19 +38,43 @@ RULES = """
 7. No topic checked is saved as other.
 """
 
-st.set_page_config(page_title="Sentence labeler", layout="centered")
 
+# Helpers
 
 def esc(text):
+    """Escape dollar signs, which Streamlit would otherwise treat as math formatting."""
     return text.replace("$", "\\$")
 
+
+def clean_name(raw):
+    """Reduce a name to lowercase letters and digits, so it is safe in a file name."""
+    return re.sub(r"[^a-z0-9]", "", raw.lower())
+
+
+def read_labels(label_file):
+    """Read saved labels. Returns {sentence_id: (labels, unsure)}, empty if there is no file."""
+    if not label_file.exists():
+        return {}
+    df = pd.read_csv(label_file, dtype=str, keep_default_na=False)
+    return {r.sentence_id: (r.labels, r.unsure) for r in df.itertuples()}
+
+
+def write_labels(label_file, saved):
+    """Write all labels to the file. Called after every sentence, so nothing is lost
+    if the app is closed."""
+    rows = [{"sentence_id": k, "labels": v[0], "unsure": v[1]} for k, v in saved.items()]
+    pd.DataFrame(rows).to_csv(label_file, index=False)
+
+
+# Page and data
+st.set_page_config(page_title="Sentence labeler", layout="centered")
 
 topics = json.loads(TOPICS_FILE.read_text(encoding="utf-8"))
 sentences = pd.read_csv(SENTENCE_FILE)
 
-# Sidebar
+# Sidebar: name, transcript selection, rules
 st.sidebar.header("Labeler")
-name = re.sub(r"[^a-z0-9]", "", st.sidebar.text_input("Your name").lower())
+name = clean_name(st.sidebar.text_input("Your name"))
 all_ids = sentences["transcript"].unique().tolist()
 chosen = st.sidebar.multiselect("Transcripts to label", all_ids, default=all_ids)
 with st.sidebar.expander("Labeling rules"):
@@ -52,42 +87,33 @@ if not name:
 LABEL_DIR.mkdir(exist_ok=True)
 label_file = LABEL_DIR / f"labels_{name}.csv"
 
-
-def read_labels():
-    if not label_file.exists():
-        return {}
-    df = pd.read_csv(label_file, dtype=str, keep_default_na=False)
-    return {r.sentence_id: (r.labels, r.unsure) for r in df.itertuples()}
-
-
-def write_labels(saved):
-    rows = [{"sentence_id": k, "labels": v[0], "unsure": v[1]} for k, v in saved.items()]
-    pd.DataFrame(rows).to_csv(label_file, index=False)
-
-
+# Queue of sentences to label, in file order
 queue = sentences[sentences["transcript"].isin(chosen)].reset_index(drop=True)
 if queue.empty:
     st.warning("Select at least one transcript.")
     st.stop()
 
-# Session state, reset when the name or the transcript selection changes
+# Session state. It is reset when the name or the transcript selection changes, and
+# starts at the first sentence that has no label yet.
 signature = (name, tuple(chosen))
 if st.session_state.get("signature") != signature:
     st.session_state.signature = signature
-    st.session_state.saved = read_labels()
+    st.session_state.saved = read_labels(label_file)
     st.session_state.pos = next(
         (i for i, sid in enumerate(queue["sentence_id"]) if sid not in st.session_state.saved),
         len(queue),
     )
-saved = st.session_state.saved
-pos = st.session_state.pos
+saved = st.session_state.saved   # {sentence_id: (labels, unsure)}
+pos = st.session_state.pos       # position in the queue
 
 if label_file.exists():
     st.sidebar.download_button("Download my labels", label_file.read_bytes(), file_name=label_file.name)
 
+# Progress
 done = sum(sid in saved for sid in queue["sentence_id"])
 st.progress(done / len(queue), text=f"{done} of {len(queue)} labeled")
 
+# End of the queue
 if pos >= len(queue):
     st.success(f"All selected transcripts are labeled. Commit and push {label_file}.")
     if st.button("Back"):
@@ -101,13 +127,14 @@ sid = row["sentence_id"]
 st.caption(f"{row['transcript']} | sentence {row['sentence_index'] + 1}")
 st.markdown(f"#### {esc(row['text'])}")
 
+# Neighboring sentences, for checking a decision only
 with st.expander("Show context"):
     same = sentences[sentences["transcript"] == row["transcript"]].set_index("sentence_index")["text"]
     i = row["sentence_index"]
     st.markdown("**Before:** " + esc(same.get(i - 1, "(start of transcript)")))
     st.markdown("**After:** " + esc(same.get(i + 1, "(end of transcript)")))
 
-# Labels
+# Label inputs. Saved labels are shown again when the labeler goes back.
 prior_labels, prior_unsure = saved.get(sid, ("", "0"))
 prior = prior_labels.split(";")
 picked = {
@@ -125,6 +152,6 @@ if left.button("Back", disabled=pos == 0):
 if right.button("Save and next", type="primary"):
     picked_topics = [t for t, v in picked.items() if v]
     saved[sid] = (";".join(picked_topics) or "other", "1" if unsure else "0")
-    write_labels(saved)
+    write_labels(label_file, saved)
     st.session_state.pos = pos + 1
     st.rerun()
