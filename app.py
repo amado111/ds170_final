@@ -1,5 +1,8 @@
 """
     Streamlit app: whole-transcript topic analysis.
+    Upload one interview transcript; the pipeline classifies each sentence by topic,
+    then the app shows per-topic coverage, supporting passages, and a highlighted transcript.
+    Run with: streamlit run app.py
 """
 from pathlib import Path
 import html
@@ -13,24 +16,28 @@ import os
 
 from summarize import summarize_topic
 
-MIN_WORDS_WARNING = 150   # shorter transcripts get a warning
+MIN_WORDS_WARNING = 150   # transcripts shorter than this get a reliability warning
 
+# Streamlit color name for each coverage status (used in :color[text] markdown)
 STATUS_COLOR = {"Covered": "green", "Partially covered": "orange", "Uncertain": "violet", "Not detected": "gray"}
+# Display text overrides; statuses not listed here are shown as-is
 STATUS_LABEL = {"Uncertain": "Uncertain, needs review"}
 
 st.set_page_config(page_title="Interview topic analysis", layout="wide")
 
-# Settings and topics
+# Load config (thresholds, paths, model names) and topic definitions from the config folder
 settings = pl.load_settings()
 topic_defs = pl.load_topics()
 TOPICS = list(topic_defs)
-rules = settings["expert_system"]
+rules = settings["expert_system"]   # rule thresholds that map strong-sentence counts to statuses
 classifier_path = Path(settings["paths"]["model_dir"]) / "classifier.joblib"
 
 def esc(s):
-    return s.replace("$", "\\$")   # a dollar sign would start math formatting in Streamlit
+    """Escape dollar signs so Streamlit's markdown doesn't render them as LaTeX math."""
+    return s.replace("$", "\\$")
 
 def get_api_key():
+    """Return the Gemini API key from Streamlit secrets or the environment, else None."""
     try:
         return st.secrets["GEMINI_API_KEY"]
     except Exception:
@@ -38,17 +45,20 @@ def get_api_key():
 
 
 def key_excerpts(res, t, n=2):
+    """Return the n highest-scoring sentences for topic t, in transcript order.
+    Used as a fallback when no AI summary is available."""
     sents = res["sentences"]
     ids = res["topics"][t]["sentence_ids"]
     top = sents.loc[ids, f"{t}_score"].nlargest(n).index
     return [sents.loc[i, "text"] for i in sorted(top, key=list(sents.index).index)]
 
+# One highlight color per topic, cycled if there are more topics than colors
 PALETTE = ["#a5d8ff", "#d0bfff", "#ffd8a8", "#b2f2bb", "#ffc9c9"]
 TOPIC_COLOR = {t: PALETTE[i % len(PALETTE)] for i, t in enumerate(TOPICS)}
 
 
 def safe(s):
-    # Escape HTML, and keep dollar signs from starting math formatting
+    """Make text safe to embed in HTML: escape tags, neutralize "$", and keep line breaks."""
     return html.escape(s).replace("$", "&#36;").replace("\n", "<br>")
 
 
@@ -57,12 +67,15 @@ def highlight_html(text, sents, shown, strong_only):
     parts, pos, n_marked = [], 0, 0
     for _, s in sents.sort_values("start").iterrows():
         start, end = int(s["start"]), int(s["end"])
-        parts.append(safe(text[pos:start]))
+        parts.append(safe(text[pos:start]))   # text between sentences (spacing, speaker labels)
 
+        # "predicted" = all topics the classifier assigned; "strong" = the high-confidence subset
         predicted = [t for t in s["topics"].split(";") if t in TOPICS]
         strong = [t for t in s["strong_topics"].split(";") if t in TOPICS]
+        # Which topics to actually color: respects the topic filter and the strong-only toggle
         marked = [t for t in (strong if strong_only else predicted) if t in shown]
 
+        # Hover tooltip listing the sentence's score for every topic
         scores = " | ".join(f"{topic_defs[t]['name']} {s[f'{t}_score']:.2f}" for t in TOPICS)
         tip = html.escape(scores, quote=True)
         body = safe(text[start:end])
@@ -73,24 +86,27 @@ def highlight_html(text, sents, shown, strong_only):
             if n == 1:
                 bg = TOPIC_COLOR[marked[0]]
             else:
+                # Multi-topic sentence: split the background into equal side-by-side color bands
                 stops = ", ".join(f"{TOPIC_COLOR[t]} {i * 100 // n}% {(i + 1) * 100 // n}%" for i, t in enumerate(marked))
                 bg = f"linear-gradient(90deg, {stops})"
-            weak = not any(t in strong for t in marked)
+            weak = not any(t in strong for t in marked)   # dotted underline if no marked topic is strong
             border = "border-bottom:2px dotted #555;" if weak else ""
             style = f"background:{bg};color:#1a1a1a;padding:1px 2px;border-radius:3px;{border}"
             parts.append(f'<span title="{tip}" style="{style}">{body}</span>')
         else:
-            parts.append(f'<span title="{tip}">{body}</span>')
+            parts.append(f'<span title="{tip}">{body}</span>')   # unhighlighted, but keep the hover scores
         pos = end
 
-    parts.append(safe(text[pos:]))
+    parts.append(safe(text[pos:]))   # any trailing text after the last sentence
     return '<div style="line-height:2;font-size:1.02rem">' + "".join(parts) + "</div>", n_marked
 
+# Stop early with a helpful message if the trained model hasn't been saved yet
 if not classifier_path.exists():
     st.error(f"Classifier not found at {classifier_path}. Run the fit and save cell in step 9 of the notebook first.")
     st.stop()
 
 
+# Cached so the embedding model and classifier load once per server session, not on every rerun
 @st.cache_resource(show_spinner="Loading the embedding model and classifier...")
 def load_models(model_name, path, topics):
     encoder = SentenceTransformer(model_name)
@@ -100,7 +116,7 @@ def load_models(model_name, path, topics):
 
 encoder, models = load_models(settings["embeddings"]["model"], str(classifier_path), tuple(TOPICS))
 
-# Sidebar
+# Sidebar: file upload, Analyze button, and a read-only view of the active settings
 st.sidebar.title("Interview topic analysis")
 uploaded = st.sidebar.file_uploader("Upload one transcript (.txt)", type=["txt"])
 analyze = st.sidebar.button("Analyze", type="primary", disabled=uploaded is None)
@@ -111,10 +127,11 @@ with st.sidebar.expander("Model settings (read only)"):
     st.write(f"Strong sentence: score of at least {settings['aggregation']['t_strong']}")
     st.write(f"Covered: at least {rules['covered_min_strong']} strong sentences")
 
-# Run the analysis
+# Run the analysis when the button is pressed; results are kept in session_state so they
+# survive Streamlit reruns (e.g., switching tabs or toggling widgets)
 if analyze:
     try:
-        text = uploaded.getvalue().decode("utf-8-sig")
+        text = uploaded.getvalue().decode("utf-8-sig")   # utf-8-sig also strips a BOM if present
     except UnicodeDecodeError:
         st.error("The file is not UTF-8 text.")
         st.stop()
@@ -126,12 +143,12 @@ if analyze:
             st.session_state["result"] = pl.analyze_transcript(
                 text, encoder, models, TOPICS, settings, name=Path(uploaded.name).stem)
         st.session_state["text"] = text
-        st.session_state["summaries"] = {}
-    except ValueError as e:
+        st.session_state["summaries"] = {}   # clear summaries left over from a previous transcript
+    except ValueError as e:   # raised by the pipeline for unusable input (e.g., no sentences found)
         st.error(str(e))
         st.stop()
 
-# Main area
+# Main area: show instructions until a transcript has been analyzed
 st.title("Whole-transcript topic analysis")
 
 if "result" not in st.session_state:
@@ -148,11 +165,12 @@ st.caption(f"{res['name']} | {len(res['sentences'])} sentences | {n_words} words
 if n_words < MIN_WORDS_WARNING:
     st.warning("This transcript is short, so the coverage statuses will be unreliable.")
 
-tab_overview, tab_summary, tab_detail, tab_transcript, tab_sentences = st.tabs(
-    ["Overview", "Readable summary", "Topic detail", "Transcript", "Sentences"])
+# Five views of the same result
+tab_overview, tab_summary, tab_detail, tab_transcript = st.tabs(
+    ["Overview", "Readable summary", "Topic detail", "Transcript"])
 
 with tab_overview:
-    # Topic cards
+    # One card per topic: status, evidence level, and strong/weak sentence counts
     cols = st.columns(len(TOPICS))
     for col, t in zip(cols, TOPICS):
         r = res["topics"][t]
@@ -162,7 +180,7 @@ with tab_overview:
             st.caption(f"Evidence: {r['strength']}")
             st.write(f"{r['n_strong']} strong, {r['n_weak']} weak")
 
-    # Sentences per topic
+    # Bar chart of strong vs. weak sentence counts for each topic
     st.subheader("Predicted sentences per topic")
     counts = pd.DataFrame(
         {"Strong": [res["topics"][t]["n_strong"] for t in TOPICS],
@@ -171,7 +189,7 @@ with tab_overview:
     )
     st.bar_chart(counts)
 
-    # Summary table
+    # Pipeline summary table with column names made user-friendly
     st.subheader("Summary")
     table = res["summary"].copy()
     table["topic"] = table["topic"].map(lambda t: topic_defs[t]["name"])
@@ -197,25 +215,27 @@ with tab_overview:
 
 with tab_summary:
     api_key = get_api_key()
-    cfg = settings.get("summary", {})
+    cfg = settings.get("summary", {})   # optional model name and temperature for the Gemini call
     st.write("Summaries are written by an AI model from the sentences the system assigned to each topic. They do not affect the statuses.")
     if api_key is None:
         st.info("No Gemini API key found, so key excerpts are shown. Set GEMINI_API_KEY as a Streamlit secret or an environment variable.")
     st.caption("Pressing the button sends the predicted sentences of each detected topic to the Gemini API.")
 
+    # Summaries are generated only on demand, since each call sends text to an external API
     if st.button("Generate readable summary", disabled=api_key is None):
         summaries = {}
         with st.spinner("Writing summaries..."):
             for t in TOPICS:
                 r = res["topics"][t]
                 if r["n_sentences"] == 0:
-                    continue
+                    continue   # nothing to summarize for undetected topics
                 texts_t = res["sentences"].loc[r["sentence_ids"], "text"].tolist()
                 summaries[t] = summarize_topic(
                     topic_defs[t]["name"], r["status"], texts_t, api_key,
                     cfg.get("model", ""), cfg.get("temperature", 0))
         st.session_state["summaries"] = summaries
 
+    # Show each topic's summary if generated; otherwise (or on error) fall back to key excerpts
     summaries = st.session_state.get("summaries", {})
     for t in TOPICS:
         r = res["topics"][t]
@@ -224,7 +244,7 @@ with tab_summary:
             if r["n_sentences"] == 0:
                 st.write("No summary. No sentence was predicted for this topic.")
                 continue
-            summary, error = summaries.get(t, (None, None))
+            summary, error = summaries.get(t, (None, None))   # summarize_topic returns (summary, error)
             if summary:
                 st.write(esc(summary))
             else:
@@ -236,6 +256,7 @@ with tab_summary:
                     st.markdown(f"> {esc(line)}")
 
 with tab_detail:
+    # Breakdown for one topic: metrics, supporting passages, and key excerpts
     choice = st.radio("Topic", TOPICS, format_func=lambda t: topic_defs[t]["name"], horizontal=True)
     r = res["topics"][choice]
     sents = res["sentences"]
@@ -246,6 +267,7 @@ with tab_detail:
     st.markdown(f":{STATUS_COLOR[r['status']]}[**{STATUS_LABEL.get(r['status'], r['status'])}**] | Evidence: {r['strength']}")
     st.write(r["why"])
 
+    # Shared = sentences that also belong to another topic; Passages = groups of nearby sentences
     m = st.columns(5)
     m[0].metric("Strong", r["n_strong"])
     m[1].metric("Weak", r["n_weak"])
@@ -253,10 +275,10 @@ with tab_detail:
     m[3].metric("Passages", r["n_passages"])
     m[4].metric("Best score", f"{r['best_score']:.2f}")
 
-    # Supporting passages
+    # Supporting passages: consecutive predicted sentences grouped by the pipeline
     if r["n_sentences"] == 0:
         st.info("No sentence was predicted for this topic.")
-        closest = sents.loc[r["best_sentence_id"]]
+        closest = sents.loc[r["best_sentence_id"]]   # highest-scoring sentence, even though it fell short
         st.caption(f"Closest sentence (score {closest[score_col]:.2f}, below the decision boundary of 0):")
         st.markdown(f"> {esc(closest['text'])}")
     else:
@@ -264,11 +286,13 @@ with tab_detail:
             st.warning("Only weak evidence was found. These sentences need review.")
         st.markdown(f"#### Supporting passages ({r['n_passages']})")
         for k, p in enumerate(r["passages"], 1):
+            # All sentences whose character span falls inside this passage
             inside = sents[(sents["start"] >= p["start"]) & (sents["end"] <= p["end"])]
             with st.container(border=True):
                 st.caption(f"Passage {k} | {len(inside)} sentence(s)")
                 for sid, s in inside.iterrows():
                     tag = ":green[strong]" if s[score_col] >= t_strong else ":orange[weak]"
+                    # Flag sentences that also belong to other topics
                     others = [topic_defs[o]["name"] for o in s["topics"].split(";") if o in topic_defs and o != choice]
                     extra = f" | also: {', '.join(others)}" if others else ""
                     st.markdown(f"{tag} `{s[score_col]:.2f}`{extra}")
@@ -282,11 +306,13 @@ with tab_detail:
             st.markdown(f"> {esc(sents.loc[sid, 'text'])}")
 
 with tab_transcript:
+    # Controls for the highlighted transcript view
     left, right = st.columns([3, 2])
     shown = left.multiselect("Topics to highlight", TOPICS, default=TOPICS,
                              format_func=lambda t: topic_defs[t]["name"])
     strong_only = right.toggle("Strong sentences only", value=False)
 
+    # Color legend showing only the currently selected topics
     legend = " ".join(
         f'<span style="background:{TOPIC_COLOR[t]};color:#1a1a1a;padding:2px 10px;'
         f'border-radius:10px;margin-right:6px">{html.escape(topic_defs[t]["name"])}</span>'
@@ -299,9 +325,7 @@ with tab_transcript:
         "Hover over any sentence to see its score for every topic."
     )
 
+    # unsafe_allow_html is needed for the colored spans; all transcript text is escaped in safe()
     body, n_marked = highlight_html(text, res["sentences"], set(shown), strong_only)
     st.markdown(body, unsafe_allow_html=True)
     st.caption(f"{n_marked} of {len(res['sentences'])} sentences highlighted")
-
-with tab_sentences:
-    st.info("Coming in the next build.")
