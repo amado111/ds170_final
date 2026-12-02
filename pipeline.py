@@ -1,28 +1,66 @@
+"""Pipeline functions for whole-transcript topic analysis.
+
+Sections:
+    1. Loading files
+    2. Text processing
+    3. Topic classifiers
+    4. Evaluation
+    5. Experiments (not used in the final pipeline)
+    6. Evidence aggregation
+    7. Expert system
+    8. Final classifier
+    9. End-to-end analysis
+
+The Streamlit app uses sections 1, 2, 6, 7, 8, and 9.
+"""
+import copy
+import gc
 import json
 import re
 from pathlib import Path
 
+import joblib
+import numpy as np
 import pandas as pd
 import spacy
+import torch
+from sklearn.cluster import KMeans
+from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import precision_recall_fscore_support
+from sklearn.model_selection import LeaveOneGroupOut
 
-_nlp = None
+
+# 1. Loading files
 
 def load_settings(path="config/settings.json"):
+    """Read the settings file and return it as a dictionary."""
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
 def load_topics(path="config/topics.json"):
+    """Read the topic definitions (name, description, keywords) as a dictionary."""
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
 def load_transcripts(folder):
+    """Read every .txt file in a folder. Returns {file name without extension: text}."""
     paths = sorted(Path(folder).glob("*.txt"))
     return {p.stem: p.read_text(encoding="utf-8") for p in paths}
 
 
+# 2. Text processing
+# Each sentence keeps its character offsets in the original text, so results can be
+# highlighted in the transcript exactly as uploaded.
+
+_nlp = None
+
+
 def get_nlp():
+    """Return the sentence splitter. It is a blank English pipeline with a rule-based
+    sentencizer and is created once."""
     global _nlp
     if _nlp is None:
         _nlp = spacy.blank("en")
@@ -31,22 +69,36 @@ def get_nlp():
 
 
 def mask_markers(text, marker_pattern):
-    # Same length as the original, so offsets stay valid
+    """Replace each marker such as [noise] with spaces of the same length.
+    The length does not change, so offsets stay valid."""
     return re.sub(marker_pattern, lambda m: " " * len(m.group()), text)
 
 
 def clean_text(text, marker_pattern):
+    """Return the text used for embedding: markers removed, whitespace collapsed,
+    and no space left before punctuation. Words are not changed."""
     text = re.sub(marker_pattern, " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return re.sub(r"\s+([.,!?;:])", r"\1", text)
 
 
 def split_sentences(text, marker_pattern):
+    """Split a transcript into sentences.
+
+    Markers are masked before splitting so they cannot break a sentence. A sentence
+    with no word characters after cleaning is dropped.
+
+    Returns a list of dicts with the keys:
+        start, end  character offsets in the original text
+        text        original sentence, used for display
+        clean       cleaned sentence, used for embedding
+    """
     sentences = []
     for sent in get_nlp()(mask_markers(text, marker_pattern)).sents:
         raw = sent.text
         if not raw.strip():
             continue
+        # Trim leading and trailing whitespace from the offsets
         start = sent.start_char + len(raw) - len(raw.lstrip())
         end = sent.start_char + len(raw.rstrip())
         original = text[start:end]
@@ -58,6 +110,11 @@ def split_sentences(text, marker_pattern):
 
 
 def build_sentence_table(transcripts, marker_pattern):
+    """Split every transcript and return one table with one row per sentence.
+
+    Columns: sentence_id (for example P01_3), transcript, sentence_index, start, end,
+    text, clean.
+    """
     rows = []
     for tid, text in transcripts.items():
         for i, s in enumerate(split_sentences(text, marker_pattern)):
@@ -67,6 +124,13 @@ def build_sentence_table(transcripts, marker_pattern):
 
 
 def check_offsets(transcripts, table, marker_pattern):
+    """Check a sentence table against its transcripts. Returns a list of problems,
+    which is empty when everything is correct.
+
+    Checks that each sentence matches the text at its offsets, that sentences do not
+    overlap, that no marker is left in the cleaned text, and that no spoken text is
+    lost between sentences.
+    """
     problems = []
     for tid, text in transcripts.items():
         position, gaps = 0, []
@@ -84,19 +148,20 @@ def check_offsets(transcripts, table, marker_pattern):
             problems.append(f"{tid}: spoken text lost between sentences")
     return problems
 
-# Machine learning
-import copy
 
-import numpy as np
-import torch
-from sklearn.cluster import KMeans
-from sklearn.feature_extraction.text import CountVectorizer
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import precision_recall_fscore_support
-from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
+# 3. Topic classifiers
+# Arrays used below:
+#   X  sentence embeddings, shape (sentences, 384)
+#   Y  labels, shape (sentences, topics), True or False
+# Score functions return one score per sentence and topic. A score above 0 means the topic.
 
 def keyword_predict(texts, topics, topic_defs):
-    """A topic is predicted when any of its keywords appears in the sentence."""
+    """Keyword baseline. A topic is predicted when any of its keywords appears as a
+    whole word, ignoring case. The endings s, es, ed, and ing are allowed.
+    The number of matches does not matter. A topic with no keywords is never predicted.
+
+    Returns a True or False array of shape (sentences, topics).
+    """
     out = np.zeros((len(texts), len(topics)), dtype=bool)
     for j, t in enumerate(topics):
         if not topic_defs[t]["keywords"]:
@@ -106,8 +171,56 @@ def keyword_predict(texts, topics, topic_defs):
         out[:, j] = [bool(pattern.search(x)) for x in texts]
     return out
 
+
+def centroid_scores(Xtr, Ytr, Xte):
+    """Nearest centroid. For each topic, the score of a sentence is its cosine similarity
+    to the mean embedding of the topic's sentences minus its cosine similarity to the
+    mean embedding of all other sentences. Embeddings must be normalized."""
+    out = np.zeros((len(Xte), Ytr.shape[1]))
+    for j in range(Ytr.shape[1]):
+        pos = Xtr[Ytr[:, j]].mean(axis=0)
+        neg = Xtr[~Ytr[:, j]].mean(axis=0)
+        out[:, j] = Xte @ (pos / np.linalg.norm(pos)) - Xte @ (neg / np.linalg.norm(neg))
+    return out
+
+
+def logreg_scores(Xtr, Ytr, Xte, C):
+    """Logistic regression. One model per topic is fitted on (Xtr, Ytr) and scores Xte.
+    Class weights are balanced. C sets how closely the model fits the training data.
+    The score is the decision function, which is the distance from the boundary."""
+    out = np.zeros((len(Xte), Ytr.shape[1]))
+    for j in range(Ytr.shape[1]):
+        clf = LogisticRegression(C=C, class_weight="balanced", max_iter=1000)
+        out[:, j] = clf.fit(Xtr, Ytr[:, j]).decision_function(Xte)
+    return out
+
+
+def leave_one_transcript_out(score_fn, X, Y, groups):
+    """Cross-validation by transcript. Each transcript is held out in turn, the model is
+    fitted on the others, and the held-out sentences are scored. No transcript is in both
+    the fitting and the scoring data.
+
+    score_fn takes (Xtrain, Ytrain, Xtest) and returns scores.
+    groups holds the transcript of each sentence.
+    """
+    out = np.zeros(Y.shape)
+    for train, test in LeaveOneGroupOut().split(X, groups=groups):
+        out[test] = score_fn(X[train], Y[train], X[test])
+    return out
+
+
+# 4. Evaluation
+
 def evaluate(P, Y, topics):
-    """Compare predicted topics P with labeled topics Y (sentences x topics, True/False)."""
+    """Compare predicted topics P with labeled topics Y (True or False, sentences x topics).
+
+    Returns two items:
+        per_topic  precision, recall, F1, labeled count, and predicted count for each topic
+        overall    micro F1, macro F1, F1 for other, and exact match
+
+    Other means no topic. Exact match is the share of sentences where every topic
+    decision is correct.
+    """
     Y, P = Y.astype(int), P.astype(int)
 
     per_topic = pd.DataFrame(
@@ -129,39 +242,19 @@ def evaluate(P, Y, topics):
     return per_topic, overall
 
 
-def centroid_scores(Xtr, Ytr, Xte):
-    """Cosine similarity to the topic centroid minus similarity to the centroid of all other sentences."""
-    out = np.zeros((len(Xte), Ytr.shape[1]))
-    for j in range(Ytr.shape[1]):
-        pos = Xtr[Ytr[:, j]].mean(axis=0)
-        neg = Xtr[~Ytr[:, j]].mean(axis=0)
-        out[:, j] = Xte @ (pos / np.linalg.norm(pos)) - Xte @ (neg / np.linalg.norm(neg))
-    return out
-
-
-def logreg_scores(Xtr, Ytr, Xte, C):
-    """One logistic regression per topic. Returns the decision score, where above 0 means the topic."""
-    out = np.zeros((len(Xte), Ytr.shape[1]))
-    for j in range(Ytr.shape[1]):
-        clf = LogisticRegression(C=C, class_weight="balanced", max_iter=1000)
-        out[:, j] = clf.fit(Xtr, Ytr[:, j]).decision_function(Xte)
-    return out
-
-
-def leave_one_transcript_out(score_fn, X, Y, groups):
-    """Hold out each transcript in turn, fit on the rest, and score the held-out sentences."""
-    out = np.zeros(Y.shape)
-    for train, test in LeaveOneGroupOut().split(X, groups=groups):
-        out[test] = score_fn(X[train], Y[train], X[test])
-    return out
+# 5. Experiments
+# These were tested in the notebook and did not beat their base methods.
+# They are kept for reproducibility and are not used by the app.
 
 def learn_keywords(texts, Y, groups, topics, top_k=15, min_df=3, min_transcripts=3):
-    """Pick the words most specific to each topic, from labeled training sentences only.
+    """Pick keywords for each topic from labeled sentences.
 
-    A word is scored by its log-odds of appearing in sentences with the topic
-    against sentences without it. A word must appear in at least min_df
-    sentences and in at least min_transcripts different transcripts, so
-    words tied to one transcript are not kept.
+    A word is scored by its log-odds of appearing in sentences with the topic against
+    sentences without it. A word must appear in at least min_df sentences and in at least
+    min_transcripts transcripts, so words tied to one transcript are not kept.
+    Only single words are used.
+
+    Returns {topic: [keywords]}, with at most top_k words per topic.
     """
     groups = np.asarray(groups)
     vec = CountVectorizer(binary=True, stop_words="english", min_df=min_df)
@@ -177,6 +270,7 @@ def learn_keywords(texts, Y, groups, topics, top_k=15, min_df=3, min_transcripts
         p_neg = (df_neg + 1) / ((~pos).sum() + 2)
         log_odds = np.log(p_pos / (1 - p_pos)) - np.log(p_neg / (1 - p_neg))
 
+        # Number of transcripts in which each word appears in a sentence with the topic
         n_transcripts = np.zeros(B.shape[1], dtype=int)
         for g in np.unique(groups[pos]):
             rows = pos & (groups == g)
@@ -189,7 +283,8 @@ def learn_keywords(texts, Y, groups, topics, top_k=15, min_df=3, min_transcripts
 
 
 def cross_validate_keywords(texts, Y, groups, topics, **params):
-    """Learn keywords on the training transcripts of each fold and predict the held-out transcript."""
+    """Learn keywords on the training transcripts of each fold and predict the held-out
+    transcript. Returns a True or False array of shape (sentences, topics)."""
     texts = np.asarray(texts, dtype=object)
     groups = np.asarray(groups)
     out = np.zeros(Y.shape, dtype=bool)
@@ -198,8 +293,12 @@ def cross_validate_keywords(texts, Y, groups, topics, **params):
         out[test] = keyword_predict(texts[test], topics, {t: {"keywords": kws[t]} for t in topics})
     return out
 
+
 def multicentroid_scores(Xtr, Ytr, Xte, k=3, k_neg=1, seed=42):
-    """Closest of k topic centroids minus closest of k_neg centroids of all other sentences."""
+    """Nearest centroid with several centroids per side. The sentences of a topic are
+    clustered into k groups, and all other sentences into k_neg groups. The score is the
+    similarity to the closest topic centroid minus the similarity to the closest other
+    centroid. With k and k_neg both set to 1 this equals centroid_scores."""
     def centers(A, n):
         km = KMeans(n_clusters=min(n, len(A)), n_init=10, random_state=seed).fit(A)
         return km.cluster_centers_ / np.linalg.norm(km.cluster_centers_, axis=1, keepdims=True)
@@ -211,15 +310,17 @@ def multicentroid_scores(Xtr, Ytr, Xte, k=3, k_neg=1, seed=42):
         out[:, j] = (Xte @ pos.T).max(axis=1) - (Xte @ neg.T).max(axis=1)
     return out
 
+
 def finetune_encoder(model, texts, classes, n_classes, epochs=3, batch_size=8, lr=2e-5,
                      train_layers=2, max_seq_length=96, seed=42):
-    """Fine-tune a copy of a SentenceTransformer with a temporary softmax layer.
+    """Fine-tune a copy of a SentenceTransformer model. The original model is not changed.
 
-    Only the last train_layers transformer layers are trained, which uses less memory.
-    classes: one integer per sentence (0 to n_classes - 1). The original model is not changed.
+    A temporary layer that predicts one of n_classes classes is attached and trained
+    together with the last train_layers transformer layers. The layer is discarded
+    afterward and only the tuned model is returned. Fewer trained layers use less memory.
+
+    classes holds one integer per sentence, from 0 to n_classes - 1.
     """
-    import gc
-
     torch.manual_seed(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     tuned = copy.deepcopy(model).to(device)
@@ -257,18 +358,34 @@ def finetune_encoder(model, texts, classes, n_classes, epochs=3, batch_size=8, l
     tuned.eval()
     return tuned
 
-def aggregate_transcript(sent, pred, score, topics, t_strong):
-    """Evidence per topic for one transcript.
 
-    sent: the transcript's sentences in order (indexed by sentence_id, with start and end offsets).
-    pred, score: DataFrames indexed by sentence_id, one column per topic.
-    A sentence with a predicted topic is strong when its score is at least t_strong, and weak otherwise.
-    best_score is the highest score of any sentence for the topic, whether or not it was predicted.
+# 6. Evidence aggregation
+# A predicted sentence is one piece of evidence. A passage is a run of adjacent
+# predicted sentences.
+
+def aggregate_transcript(sent, pred, score, topics, t_strong):
+    """Collect the evidence for each topic in one transcript.
+
+    sent   the transcript's sentences in order, indexed by sentence id, with start and
+           end columns
+    pred   True or False table (sentence id x topic), predicted topics
+    score  score table with the same shape
+    A predicted sentence is strong when its score is at least t_strong, and weak otherwise.
+
+    Returns {topic: facts}. The facts are:
+        n_sentences       predicted sentences
+        n_strong, n_weak  predicted sentences split by strength
+        n_shared          predicted sentences that also have another topic
+        n_passages        runs of adjacent predicted sentences
+        best_score        highest score of any sentence for the topic, predicted or not
+        best_sentence_id  the sentence with that score
+        passages          list of (start, end) character offsets, one per passage
+        sentence_ids      ids of the predicted sentences
     """
     ids = sent.index
     P = pred.loc[ids, topics].to_numpy()
     S = score.loc[ids, topics].to_numpy()
-    n_pred = P.sum(axis=1)
+    n_pred = P.sum(axis=1)   # number of topics predicted for each sentence
 
     facts = {}
     for j, t in enumerate(topics):
@@ -276,6 +393,7 @@ def aggregate_transcript(sent, pred, score, topics, t_strong):
         pos = np.flatnonzero(mask)
         strong = mask & (S[:, j] >= t_strong)
 
+        # Group adjacent sentence positions into passages
         runs = []
         for i in pos:
             if runs and i == runs[-1][-1] + 1:
@@ -298,19 +416,37 @@ def aggregate_transcript(sent, pred, score, topics, t_strong):
 
 
 def facts_to_frame(facts):
+    """Turn {transcript: {topic: facts}} into one table with a row per transcript and topic.
+    The passages and sentence_ids columns are left out."""
     rows = [
         {"transcript": tid, "topic": t, **{k: v for k, v in f.items() if k not in ("passages", "sentence_ids")}}
         for tid, fs in facts.items() for t, f in fs.items()
     ]
     return pd.DataFrame(rows)
 
-def coverage_status(f, rules):
-    """Status, evidence strength, and explanation for one topic in one transcript.
 
-    f: the facts for the topic from aggregate_transcript. The first matching rule decides.
+# 7. Expert system
+
+def coverage_status(f, rules):
+    """Coverage status, evidence strength, and explanation for one topic in one transcript.
+
+    f      the facts for the topic from aggregate_transcript
+    rules  the expert_system settings: covered_min_strong, partial_min_strong,
+           and high_min_strong
+
+    The first matching rule decides the status:
+        Covered            at least covered_min_strong strong sentences
+        Partially covered  at least partial_min_strong strong sentences
+        Uncertain          no strong sentence, at least one weak sentence
+        Not detected       no predicted sentence
+
+    Evidence strength is High with high_min_strong or more strong sentences, Moderate
+    with covered_min_strong or more, Low with any evidence, and None with none.
+
+    Returns (status, strength, explanation).
     """
     s, w = f["n_strong"], f["n_weak"]
-    shared = f" {f['n_shared']} of the predicted sentence(s) also have another topic." if f["n_shared"] else ""
+    shared = f" {f['n_shared']} predicted sentence(s) are shared with another topic." if f["n_shared"] else ""
 
     if s >= rules["covered_min_strong"]:
         status = "Covered"
@@ -337,29 +473,44 @@ def coverage_status(f, rules):
 
 
 def ablate_topic(sent, gold_col, keep, rng):
-    """Drop the sentences labeled with a topic, keeping `keep` of them chosen at random."""
+    """Build a test case for the expert system. Drop the sentences labeled with a topic,
+    except `keep` of them chosen at random, and return the remaining sentences.
+
+    sent      sentences of one transcript, indexed by sentence id
+    gold_col  True or False Series (sentence id) marking the topic's labeled sentences
+    rng       numpy random Generator
+    """
     labeled = [i for i in sent.index if gold_col.loc[i]]
     kept = set(rng.choice(labeled, size=min(keep, len(labeled)), replace=False)) if keep > 0 else set()
     return sent.drop(index=[i for i in labeled if i not in kept])
 
+
+# 8. Final classifier
+# The final classifier is fitted on all labeled sentences and saved to one file.
+
 def fit_final_classifier(X, Y, C):
-    """Fit one logistic regression per topic on all labeled sentences."""
+    """Fit one logistic regression per topic on all labeled sentences.
+    Returns a list of models, one per topic, in topic order."""
     return [LogisticRegression(C=C, class_weight="balanced", max_iter=1000).fit(X, Y[:, j])
             for j in range(Y.shape[1])]
 
 
 def score_sentences(models, X):
-    """Decision score per sentence and topic. Above 0 means the topic."""
+    """Score sentence embeddings with the fitted models. Returns an array of shape
+    (sentences, topics). A score above 0 means the topic."""
     return np.column_stack([m.decision_function(X) for m in models])
 
 
 def save_classifier(path, models, topics, embedding_model, C):
+    """Save the models with the topic list, the embedding model name, and C."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     joblib.dump({"models": models, "topics": list(topics),
                  "embedding_model": embedding_model, "C": C}, path)
 
 
 def load_classifier(path, embedding_model, topics):
+    """Load a saved classifier. Raises ValueError if it was fitted with a different
+    embedding model or a different topic list."""
     bundle = joblib.load(path)
     if bundle["embedding_model"] != embedding_model:
         raise ValueError(f"Classifier was fitted on {bundle['embedding_model']}, not {embedding_model}.")
@@ -368,15 +519,35 @@ def load_classifier(path, embedding_model, topics):
     return bundle["models"]
 
 
-# End to end function package
-import joblib
+# 9. End-to-end analysis
 
 def analyze_transcript(text, encoder, models, topics, settings, name="T"):
-    """Full analysis of one transcript. The app calls this function."""
+    """Analyze one transcript from raw text. The app calls this function.
+
+    text      the transcript
+    encoder   the SentenceTransformer model
+    models    the fitted classifier from load_classifier
+    settings  the settings dictionary
+    name      label used in sentence ids
+
+    Steps: split into sentences, embed, score, predict topics, aggregate evidence,
+    and apply the expert rules.
+
+    Returns a dict with:
+        name       the transcript name
+        sentences  table with one row per sentence: start, end, text, a score for each
+                   topic, topics (predicted topics or other), and strong_topics
+        topics     {topic: facts, plus status, strength, why}. The passages are dicts
+                   with start, end, and text.
+        summary    table with one row per topic
+
+    Raises ValueError if the text has no sentences.
+    """
     sentences = split_sentences(text, settings["preprocessing"]["marker_pattern"])
     if not sentences:
         raise ValueError("No sentences found in the transcript.")
 
+    # Score each sentence
     ids = [f"{name}_{i}" for i in range(len(sentences))]
     sent = pd.DataFrame(sentences, index=ids)
     X = encoder.encode(sent["clean"].tolist(), normalize_embeddings=True, batch_size=64)
@@ -385,6 +556,7 @@ def analyze_transcript(text, encoder, models, topics, settings, name="T"):
     t_strong = settings["aggregation"]["t_strong"]
     strong = pred & (score >= t_strong)
 
+    # Evidence and status for each topic
     facts = aggregate_transcript(sent, pred, score, topics, t_strong)
     results = {}
     for t in topics:
@@ -394,12 +566,14 @@ def analyze_transcript(text, encoder, models, topics, settings, name="T"):
         r.update(status=status, strength=strength, why=why)
         results[t] = r
 
+    # Sentence table
     out = sent[["start", "end", "text"]].copy()
     for t in topics:
         out[f"{t}_score"] = score[t].round(3)
     out["topics"] = pred.apply(lambda r: ";".join(t for t in topics if r[t]) or "other", axis=1)
     out["strong_topics"] = strong.apply(lambda r: ";".join(t for t in topics if r[t]), axis=1)
 
+    # Summary table
     summary = pd.DataFrame([{
         "topic": t, "status": r["status"], "strength": r["strength"],
         "strong": r["n_strong"], "weak": r["n_weak"], "passages": r["n_passages"],
