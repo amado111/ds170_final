@@ -1,0 +1,11 @@
+streamlit
+spacy
+pandas
+numpy
+scikit-learn
+sentence-transformers
+torch
+joblib
+matplotlib
+ipywidgets
+google-genai
