@@ -1,0 +1,25 @@
+# Virtual environment
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Local cache (embeddings, labeling sessions)
+cache/
+
+# Secrets (e.g. Gemini API key)
+.env
+.streamlit
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Uncomment if the dataset should not be committed
+# dataset/
