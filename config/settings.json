@@ -64,7 +64,7 @@
     "gold_covered_min_labeled": 3
   },
   "summary": {
-    "model": "gemini-3.8-flash",
+    "model": "gemini-2.5-flash",
     "temperature": 0
   },
   "seed": 42

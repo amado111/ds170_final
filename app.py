@@ -1,6 +1,6 @@
 """
-    Streamlit app: whole-transcript topic analysis.
-    Upload one interview transcript; the pipeline classifies each sentence by topic,
+    Streamlit app: Sentence-Level Topic Classification in Transcripts Using Embeddings and Logistic Regression.
+    Upload one transcript; the pipeline classifies each sentence by topic,
     then the app shows per-topic coverage, supporting passages, and a highlighted transcript.
     Run with: streamlit run app.py
 """
@@ -14,7 +14,7 @@ from sentence_transformers import SentenceTransformer
 import pipeline as pl
 import os
 
-from summarize import summarize_topic
+from summarize import summarize_topics
 
 MIN_WORDS_WARNING = 150   # transcripts shorter than this get a reliability warning
 
@@ -23,7 +23,7 @@ STATUS_COLOR = {"Covered": "green", "Partially covered": "orange", "Uncertain": 
 # Display text overrides; statuses not listed here are shown as-is
 STATUS_LABEL = {"Uncertain": "Uncertain, needs review"}
 
-st.set_page_config(page_title="Interview topic analysis", layout="wide")
+st.set_page_config(page_title="Sentence-level topic classification", layout="wide")
 
 # Load config (thresholds, paths, model names) and topic definitions from the config folder
 settings = pl.load_settings()
@@ -102,7 +102,7 @@ def highlight_html(text, sents, shown, strong_only):
 
 # Stop early with a helpful message if the trained model hasn't been saved yet
 if not classifier_path.exists():
-    st.error(f"Classifier not found at {classifier_path}. Run the fit and save cell in step 9 of the notebook first.")
+    st.error(f"Classifier not found at {classifier_path}. Run the fit and save cell in step 8 of the notebook first.")
     st.stop()
 
 
@@ -117,7 +117,7 @@ def load_models(model_name, path, topics):
 encoder, models = load_models(settings["embeddings"]["model"], str(classifier_path), tuple(TOPICS))
 
 # Sidebar: file upload, Analyze button, and a read-only view of the active settings
-st.sidebar.title("Interview topic analysis")
+st.sidebar.title("Sentence-level topic classification")
 uploaded = st.sidebar.file_uploader("Upload one transcript (.txt)", type=["txt"])
 analyze = st.sidebar.button("Analyze", type="primary", disabled=uploaded is None)
 
@@ -144,17 +144,21 @@ if analyze:
                 text, encoder, models, TOPICS, settings, name=Path(uploaded.name).stem)
         st.session_state["text"] = text
         st.session_state["summaries"] = {}   # clear summaries left over from a previous transcript
+        st.session_state["summary_error"] = None
     except ValueError as e:   # raised by the pipeline for unusable input (e.g., no sentences found)
         st.error(str(e))
         st.stop()
 
 # Main area: show instructions until a transcript has been analyzed
-st.title("Whole-transcript topic analysis")
+st.title("Sentence-Level Topic Classification in Transcripts")
+st.caption("Using embeddings and logistic regression")
 
 if "result" not in st.session_state:
     st.write(
-        "Upload one respondent-only interview transcript in the sidebar and press Analyze. "
-        "The tool reports which of five student-concern topics appear in the transcript and how well each is covered."
+        "Upload one transcript in the sidebar and press Analyze. "
+        "Each sentence is classified by topic, and the tool reports which of the configured topics appear in the "
+        "transcript and how well each is covered. The topics are set in config/topics.json "
+        "(this demo uses five student-concern topics)."
     )
     st.stop()
 
@@ -208,35 +212,33 @@ with tab_overview:
             f"Moderate with {rules['covered_min_strong']} or more, and Low with fewer."
         )
 
-    st.caption(
-        "Topic detection is an aid for reading interviews and not a judgment about a student. "
-        "Thresholds were set on 16 synthetic transcripts, so scores on real transcripts may differ."
-    )
-
 with tab_summary:
     api_key = get_api_key()
     cfg = settings.get("summary", {})   # optional model name and temperature for the Gemini call
-    st.write("Summaries are written by an AI model from the sentences the system assigned to each topic. They do not affect the statuses.")
+    st.write("Summaries are written by an AI model from all the sentences the system assigned to each topic. They do not affect the statuses.")
     if api_key is None:
         st.info("No Gemini API key found, so key excerpts are shown. Set GEMINI_API_KEY as a Streamlit secret or an environment variable.")
-    st.caption("Pressing the button sends the predicted sentences of each detected topic to the Gemini API.")
+    st.caption("Note: These generated summaries are not part of the methodology pipeline and were done through API calls to Gemini.")
 
-    # Summaries are generated only on demand, since each call sends text to an external API
+    # Summaries are generated only on demand, in one API call for all detected topics
     if st.button("Generate readable summary", disabled=api_key is None):
-        summaries = {}
+        items = {}
+        for t in TOPICS:
+            r = res["topics"][t]
+            if r["n_sentences"] > 0:   # nothing to summarize for undetected topics
+                items[topic_defs[t]["name"]] = (r["status"], res["sentences"].loc[r["sentence_ids"], "text"].tolist())
         with st.spinner("Writing summaries..."):
-            for t in TOPICS:
-                r = res["topics"][t]
-                if r["n_sentences"] == 0:
-                    continue   # nothing to summarize for undetected topics
-                texts_t = res["sentences"].loc[r["sentence_ids"], "text"].tolist()
-                summaries[t] = summarize_topic(
-                    topic_defs[t]["name"], r["status"], texts_t, api_key,
-                    cfg.get("model", ""), cfg.get("temperature", 0))
-        st.session_state["summaries"] = summaries
+            by_name, error = summarize_topics(items, api_key, cfg.get("model", ""))
+        # Store by topic key so the display loop below can look them up
+        st.session_state["summaries"] = {t: by_name[topic_defs[t]["name"]] for t in TOPICS
+                                         if by_name and topic_defs[t]["name"] in by_name}
+        st.session_state["summary_error"] = error
 
     # Show each topic's summary if generated; otherwise (or on error) fall back to key excerpts
     summaries = st.session_state.get("summaries", {})
+    error = st.session_state.get("summary_error")
+    if error:
+        st.warning(f"Summary unavailable ({error}). Showing key excerpts.")
     for t in TOPICS:
         r = res["topics"][t]
         with st.container(border=True):
@@ -244,13 +246,11 @@ with tab_summary:
             if r["n_sentences"] == 0:
                 st.write("No summary. No sentence was predicted for this topic.")
                 continue
-            summary, error = summaries.get(t, (None, None))   # summarize_topic returns (summary, error)
+            summary = summaries.get(t)
             if summary:
                 st.write(esc(summary))
             else:
-                if error:
-                    st.caption(f"Summary unavailable ({error}). Showing key excerpts.")
-                else:
+                if not error:
                     st.caption("Key excerpts. Generate a summary to replace them.")
                 for line in key_excerpts(res, t):
                     st.markdown(f"> {esc(line)}")
