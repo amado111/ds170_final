@@ -32,6 +32,33 @@ TOPICS = list(topic_defs)
 rules = settings["expert_system"]   # rule thresholds that map strong-sentence counts to statuses
 classifier_path = Path(settings["paths"]["model_dir"]) / "classifier.joblib"
 
+# About text shown on the Overview tab
+ABOUT = """
+### What this app does
+
+Upload a transcript and the app tells you **which topics it talks about and how well each one is covered**. It reads every sentence, decides which topic (if any) the sentence is about, and then adds up the evidence for each topic across the whole transcript. You get a status for each topic, the passages that support it, and a color-highlighted copy of the transcript so you can check the result yourself.
+
+### How it works
+
+1. **Split into sentences.** The transcript is cut into sentences, and each sentence keeps its position in the original text so it can be highlighted later. Bracketed markers such as `[noise]` are removed before analysis.
+2. **Turn each sentence into numbers.** A pretrained language model (`all-MiniLM-L6-v2`) converts each sentence into a list of 384 numbers called an embedding. Sentences with similar meaning get similar numbers, even if they use different words. The model is used as is and is not retrained.
+3. **Classify each sentence.** A logistic regression, trained on 446 hand-labeled sentences, scores every sentence against every topic. A positive score means the sentence belongs to that topic, and a higher score means more confidence. A sentence with no positive score is labeled `other`.
+4. **Gather evidence per topic.** Predicted sentences with a score of at least 1.3 count as **strong**, and the rest count as **weak**. In validation, strong sentences were about 92% correct and weak ones about 55%. Neighboring predicted sentences are grouped into **passages**.
+5. **Apply expert rules.** A short set of fixed rules turns the counts into a status:
+   - **Covered:** 3 or more strong sentences
+   - **Partially covered:** 1 or 2 strong sentences
+   - **Uncertain, needs review:** only weak sentences
+   - **Not detected:** no sentence predicted for the topic
+
+### Why this design
+
+Classifying single sentences keeps each label tied to one piece of text, which makes the result easy to inspect. The rules at the end are written by hand and not learned, so you can read exactly why a topic got its status. The optional AI summary only rewrites the sentences already assigned to a topic. It does not change any status.
+
+### Analysis Results
+
+The classifier was trained and checked on 16 synthetic interview transcripts, with a macro F1 of 0.84 under leave-one-transcript-out cross-validation. Results on real transcripts may differ, and the topics are set in `config/topics.json`.
+"""
+
 def esc(s):
     """Escape dollar signs so Streamlit's markdown doesn't render them as LaTeX math."""
     return s.replace("$", "\\$")
@@ -174,6 +201,7 @@ tab_overview, tab_summary, tab_detail, tab_transcript = st.tabs(
     ["Overview", "Readable summary", "Topic detail", "Transcript"])
 
 with tab_overview:
+    st.markdown(ABOUT)
     # One card per topic: status, evidence level, and strong/weak sentence counts
     cols = st.columns(len(TOPICS))
     for col, t in zip(cols, TOPICS):
