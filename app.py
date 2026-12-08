@@ -143,10 +143,19 @@ def load_models(model_name, path, topics):
 
 encoder, models = load_models(settings["embeddings"]["model"], str(classifier_path), tuple(TOPICS))
 
-# Sidebar: file upload, Analyze button, and a read-only view of the active settings
+# Sidebar: file upload, Analyze button, and a read-only view of the active settings, also added a manual text input option
 st.sidebar.title("Sentence-level topic classification")
-uploaded = st.sidebar.file_uploader("Upload one transcript (.txt)", type=["txt"])
-analyze = st.sidebar.button("Analyze", type="primary", disabled=uploaded is None)
+
+mode = st.sidebar.radio("Input", ["Upload file", "Paste text"], horizontal=True)
+uploaded, pasted = None, ""
+if mode == "Upload file":
+    uploaded = st.sidebar.file_uploader("Upload one transcript (.txt)", type=["txt"])
+else:
+    pasted = st.sidebar.text_area("Paste transcript text", height=250,
+                                  placeholder="Paste a transcript here, then press Analyze.")
+
+has_input = uploaded is not None or bool(pasted.strip())
+analyze = st.sidebar.button("Analyze", type="primary", disabled=not has_input)
 
 with st.sidebar.expander("Model settings (read only)"):
     st.write(f"Embedding model: `{settings['embeddings']['model']}`")
@@ -157,22 +166,27 @@ with st.sidebar.expander("Model settings (read only)"):
 # Run the analysis when the button is pressed; results are kept in session_state so they
 # survive Streamlit reruns (e.g., switching tabs or toggling widgets)
 if analyze:
-    try:
-        text = uploaded.getvalue().decode("utf-8-sig")   # utf-8-sig also strips a BOM if present
-    except UnicodeDecodeError:
-        st.error("The file is not UTF-8 text.")
-        st.stop()
+    if mode == "Upload file":
+        try:
+            text = uploaded.getvalue().decode("utf-8-sig")   # utf-8-sig also strips a BOM if present
+        except UnicodeDecodeError:
+            st.error("The file is not UTF-8 text.")
+            st.stop()
+        name = Path(uploaded.name).stem
+    else:
+        text = pasted
+        name = "Pasted text"
     if not text.strip():
-        st.error("The file is empty.")
+        st.error("The text is empty.")
         st.stop()
     try:
         with st.spinner("Analyzing..."):
             st.session_state["result"] = pl.analyze_transcript(
-                text, encoder, models, TOPICS, settings, name=Path(uploaded.name).stem)
+                text, encoder, models, TOPICS, settings, name=name)
         st.session_state["text"] = text
-        st.session_state["summaries"] = {}   # clear summaries left over from a previous transcript
+        st.session_state["summaries"] = {}
         st.session_state["summary_error"] = None
-    except ValueError as e:   # raised by the pipeline for unusable input (e.g., no sentences found)
+    except ValueError as e:
         st.error(str(e))
         st.stop()
 
